@@ -228,7 +228,7 @@ func toolDefinitions() []map[string]any {
 				"properties": map[string]any{
 					"host":          map[string]any{"type": "string", "description": "Host alias from list_hosts (must have 'clickhouse' configured in hosts.json)"},
 					"sql":           map[string]any{"type": "string", "description": "Single read-only ClickHouse SQL query (SELECT / SHOW / DESCRIBE)"},
-					"format":        map[string]any{"type": "string", "description": "Optional ClickHouse output format (e.g. Native, TabSeparated, JSONEachRow)"},
+					"output_format": map[string]any{"type": "string", "description": "Optional ClickHouse output format (e.g. Native, TabSeparated, JSONEachRow)"},
 					"compress_gzip": map[string]any{"type": "boolean", "description": "Gzip stream on remote before transferring (recommended true for Native exports)"},
 					"output_file":   map[string]any{"type": "string", "description": "Optional relative path under local exports/ (e.g. 'humeng/clickhouse/metrics_samples_energy_7d.native.gz')"},
 				},
@@ -566,12 +566,17 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 		var a struct {
 			Host         string `json:"host"`
 			SQL          string `json:"sql"`
+			OutputFormat string `json:"output_format"`
 			Format       string `json:"format"`
 			CompressGzip bool   `json:"compress_gzip"`
 			OutputFile   string `json:"output_file"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return "invalid args: " + err.Error(), true
+		}
+		chFormat := a.OutputFormat
+		if chFormat == "" {
+			chFormat = a.Format
 		}
 		if err := validator.ValidateReadOnlySQL(a.SQL); err != nil {
 			client.WriteAudit(sshclient.AuditEntry{
@@ -580,7 +585,7 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 			})
 			return "BLOCKED BY READ-ONLY SQL POLICY: " + err.Error(), true
 		}
-		if err := validator.ValidateClickHouseFormat(a.Format); err != nil {
+		if err := validator.ValidateClickHouseFormat(chFormat); err != nil {
 			return "BLOCKED: " + err.Error(), true
 		}
 		hc, err := client.ResolveHost(a.Host)
@@ -601,8 +606,8 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 			fmt.Sprintf("--max_threads=%d", hc.ClickHouse.MaxThreads),
 			fmt.Sprintf("--max_memory_usage=%d", hc.ClickHouse.MaxMemoryUsage),
 		}
-		if a.Format != "" {
-			args = append(args, "--format="+a.Format)
+		if chFormat != "" {
+			args = append(args, "--format="+chFormat)
 		}
 
 		auditArgs := append([]string{}, args...)
