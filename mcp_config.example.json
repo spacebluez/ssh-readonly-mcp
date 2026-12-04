@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ssh-readonly-debug": {
+      "command": "/ABSOLUTE/PATH/TO/ssh-readonly-mcp/bin/ssh-ro-mcp",
+      "args": [],
+      "env": {
+        "PLUGIN_ROOT": "/ABSOLUTE/PATH/TO/ssh-readonly-mcp"
+      }
+    }
+  }
+}

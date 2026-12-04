@@ -1,0 +1,22 @@
+# Sensitive credentials & runtime logs
+hosts.json
+logs/
+*.log
+*.jsonl
+
+# Compiled binaries
+bin/
+*.exe
+*.out
+*.dll
+*.so
+*.dylib
+
+# Machine-specific MCP config (contains local absolute paths)
+mcp_config.json
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

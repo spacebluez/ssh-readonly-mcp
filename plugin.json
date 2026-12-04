@@ -1,0 +1,12 @@
+{
+  "name": "ssh-readonly-debug",
+  "displayName": "SSH Read-Only Debug",
+  "version": "1.0.0",
+  "description": "Hard-enforced read-only Linux troubleshooting over SSH (password auth) using a Bash AST allowlist MCP server, credential isolation, and PreToolUse raw-SSH blocking.",
+  "repository": "https://github.com/spacebluez/ssh-readonly-mcp",
+  "suggestedPrompts": [
+    "列出当前已配置的客户机并帮我检查 customer-app-1 的系统负载和磁盘空间",
+    "只读排查 customer-app-1 上 nginx 服务异常和最近 100 行错误日志",
+    "分析 customer-app-1 最近 30 分钟的服务报错原因，并给出修复命令建议（不要修改服务器）"
+  ]
+}
