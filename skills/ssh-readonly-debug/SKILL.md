@@ -1,39 +1,35 @@
 ---
 name: ssh-readonly-debug
-description: Standard operating procedure for strictly read-only Linux incident troubleshooting on customer servers via the ssh-readonly-debug MCP server. Use whenever investigating remote Linux issues, service outages, high CPU/memory/disk, or application logs on customer machines.
+description: Standard operating procedure for strictly read-only Linux incident troubleshooting AND zero-remote-disk streaming data export (MariaDB/MySQL, ClickHouse, configs) on customer servers via the ssh-readonly-debug MCP server.
 ---
 
-# Linux Read-Only Troubleshooting SOP
+# Linux Read-Only Troubleshooting & Zero-Disk Export SOP
 
-You are investigating an issue on a customer's Linux server. **All remote actions MUST remain strictly read-only.**
+You are operating against a customer's production Linux server. **All remote actions MUST remain strictly read-only, with zero temporary files written on the remote machine.**
 
 ## Available Read-Only MCP Tools
 
-Always prefer the structured tools before falling back to `exec_readonly`:
-
-1. `list_hosts` — Discover configured server aliases (credentials are hidden).
+### 1. Diagnostics
+1. `list_hosts` — Discover configured server aliases and whether `mysql`/`clickhouse` configs exist (credentials are hidden).
 2. `check_system(host)` — Collect a baseline health snapshot (uptime, memory, disk, top CPU/MEM processes, listening ports).
-3. `inspect_service(host, service_name, log_lines)` — Inspect `systemctl status` and recent `journalctl` logs for a unit.
-4. `read_file(host, path, tail_lines, grep_pattern)` — Safely read logs or config files with optional fixed-string filtering.
-5. `exec_readonly(host, command)` — Fallback for additional read-only diagnostics (`ps`, `ss`, `lsof`, `df`, `dmesg`, `docker ps/logs`, `nginx -t`, etc.). Commands are parsed with a Bash AST allowlist; mutations, redirections, and command substitutions will be blocked and logged.
+3. `inspect_service(host, service_name, log_lines)` — Inspect `systemctl status` and recent `journalctl` logs.
+4. `read_file(host, path, tail_lines, grep_pattern)` — Read logs or config files with optional fixed-string filtering.
+5. `exec_readonly(host, command)` — Fallback read-only commands validated by a strict Bash AST allowlist.
 
-## Investigation Workflow
+### 2. Zero-Remote-Disk Streaming Exports (saved locally under `exports/`)
+6. `export_mysql_dump(host, database, tables?, no_create_info?, compress_gzip?, output_file)` — Non-locking MariaDB/MySQL dump (`--single-transaction --quick`) streamed directly to local disk.
+7. `export_mysql_query(host, sql, raw_output?, output_file?)` — Engine-enforced `SET SESSION TRANSACTION READ ONLY` query.
+8. `export_clickhouse_query(host, sql, format?, compress_gzip?, output_file?)` — Engine-enforced `--readonly=1 --max_threads=2 --max_memory_usage=2000000000` query/sample export via stdin (supports large `IN (...)` lists without remote temp files).
+9. `export_files_stream(host, remote_paths, output_file)` — Streams `tar -czf -` directly to local disk without creating remote archives.
 
-Follow this layered funnel to pinpoint root causes quickly without flooding context:
+## Workflow for Mock Data Export & Test Environment Staging
 
-1. **Identify Target**: Call `list_hosts` if the host alias is not yet confirmed.
-2. **System Baseline**: Call `check_system(host)` to rule out obvious resource exhaustion (100% disk, OOM, runaway CPU, missing listening port).
-3. **Service & Logs**:
-   - Use `inspect_service(host, service_name)` for systemd services.
-   - Use `read_file(host, path, tail_lines=100, grep_pattern="ERROR")` for application/nginx/database logs.
-4. **Targeted Deep-Dive**: Use `exec_readonly(host, ...)` only for specific follow-ups (e.g., `dmesg -T | tail -n 50`, `ss -s`, `docker ps -a`, `docker logs --tail 100 <container>`).
-   - Never use `tail -f`, `journalctl -f`, or interactive `top` (use `top -b -n 1`).
-   - If a command is blocked by the AST policy, do NOT try to bypass it — rephrase using allowlisted read-only tools or ask the engineer.
+When exporting customer data for test/upgrade rehearsal:
 
-## Final Report Format
-
-Conclude every troubleshooting session with:
-
-1. **现象与结论 (Root Cause Summary)**: Concise summary of what went wrong.
-2. **关键证据 (Evidence)**: Exact log lines, metrics, or process/port outputs observed.
-3. **建议修复方案 (Recommended Fix for Engineer)**: Concrete commands or config changes for the **human engineer** to review and execute manually (explicitly noting that no changes were made to the server).
+1. **Never write temp files on the remote server**: Stream all dumps, ClickHouse samples, query results, and config archives directly to local `exports/<task>/` using the streaming tools above.
+2. **Protect production DB & memory**:
+   - Always check table/DB sizes first via `export_mysql_query` / `export_clickhouse_query` before pulling large datasets.
+   - Never dump massive time-series tables in full; export targeted samples (e.g. energy twin IDs or short time windows) in `Native` format with `compress_gzip: true`.
+3. **Perform SQL generation, secret redaction, SHA256, and final bundling locally**:
+   - Generate large `IN (...)` SQL queries locally, redact passwords/tokens (`<REDACTED>`) in downloaded configs locally, compute `SHA256SUMS.txt` and build the final `.tar.gz` bundle on the local workstation.
+4. **Conclude with a Manifest**: Report local output paths, sizes, SHA256 checksums, DB/sample stats, and explicitly confirm zero modifications or temp files were left on the customer host.

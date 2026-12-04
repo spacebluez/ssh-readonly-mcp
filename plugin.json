@@ -1,8 +1,8 @@
 {
   "name": "ssh-readonly-debug",
   "displayName": "SSH Read-Only Debug",
-  "version": "1.0.0",
-  "description": "Hard-enforced read-only Linux troubleshooting over SSH (password auth) using a Bash AST allowlist MCP server, credential isolation, and PreToolUse raw-SSH blocking.",
+  "version": "1.1.0",
+  "description": "Hard-enforced read-only Linux troubleshooting and zero-remote-disk streaming data export (MySQL/MariaDB, ClickHouse, files) over SSH with Bash AST allowlist, engine-level read-only guards, credential isolation, and PreToolUse raw-SSH blocking.",
   "repository": "https://github.com/spacebluez/ssh-readonly-mcp",
   "suggestedPrompts": [
     "列出当前已配置的客户机并帮我检查 customer-app-1 的系统负载和磁盘空间",

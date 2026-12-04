@@ -11,8 +11,13 @@
 
 `ssh-readonly-mcp` 通过**四层硬边界**彻底解决这个问题：
 
-1. **结构化只读 MCP 工具**：优先提供 `list_hosts`、`check_system`、`inspect_service`、`read_file` 四个参数化只读工具，覆盖 80% 排查场景，防路径穿越与命令注入。
-2. **Bash AST 语法级白名单（`exec_readonly`）**：基于 `mvdan.cc/sh/v3/syntax` 解析完整 Bash AST，而非脆弱的正则黑名单：
+1. **结构化只读排查 MCP 工具**：提供 `list_hosts`、`check_system`、`inspect_service`、`read_file` 四个参数化只读工具，覆盖 80% 排查场景，防路径穿越与命令注入。
+2. **远程零落盘 · 本地流式只读导出（v1.1 新增）**：
+   * `export_mysql_dump`：强制 `--single-transaction --quick`（不锁表）+ `gzip` 流式直写本地 `exports/`，不占客户机磁盘。
+   * `export_mysql_query`：SQL 校验 + 引擎级 `SET SESSION TRANSACTION READ ONLY` 双重只读保护。
+   * `export_clickhouse_query`：SQL 校验 + 引擎级 `--readonly=1 --max_threads=2 --max_memory_usage=2000000000` 防写防 OOM，SQL 走 stdin 支持超长 `IN (...)` 抽样并 `Native + gzip` 流式落盘本地。
+   * `export_files_stream`：通过 `tar -czf -` 流式拉取文件/配置到本地，不在客户机写任何临时包。
+3. **Bash AST 语法级白名单（`exec_readonly`）**：基于 `mvdan.cc/sh/v3/syntax` 解析完整 Bash AST，而非脆弱的正则黑名单：
    * 只放行严格白名单内的只读命令（`cat`/`head`/`tail`/`grep`/`ps`/`ss`/`df`/`free`/`journalctl`/`systemctl status`/`docker ps|logs|inspect`/`nginx -t` 等）。
    * **硬拦截**所有重定向（仅允许 `2>/dev/null`、`2>&1`）、命令替换 `$(...)`/`` `...` ``、进程替换、变量赋值/展开、子 Shell/循环控制流、后台执行 `&`。
    * **硬拦截**高危命令及写参数（`rm`/`mv`/`cp`/`sed`/`awk`/`find`/`tee`/`xargs`/`python`/`bash`/`systemctl restart`/`docker exec|rm`/`nginx -s`/`dmesg -C`/`sysctl -w`/`tail -f` 等）。

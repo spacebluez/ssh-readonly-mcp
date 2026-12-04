@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"ssh-readonly-debug/sshclient"
 	"ssh-readonly-debug/validator"
@@ -98,7 +99,7 @@ func handleRequest(client *sshclient.Client, req rpcRequest) rpcResponse {
 				},
 				"serverInfo": map[string]any{
 					"name":    "ssh-readonly-debug",
-					"version": "1.0.0",
+					"version": "1.1.0",
 				},
 			},
 		}
@@ -133,7 +134,7 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "list_hosts",
-			"description": "List configured target Linux servers (aliases, IPs, ports, users, descriptions). Passwords are never exposed.",
+			"description": "List configured target Linux servers and whether MySQL/ClickHouse export configs are present. Passwords are never exposed.",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -189,7 +190,91 @@ func toolDefinitions() []map[string]any {
 				"required": []string{"host", "command"},
 			},
 		},
+		{
+			"name":        "export_mysql_dump",
+			"description": "Stream a non-locking MariaDB/MySQL dump (--single-transaction --quick) directly to a local file under exports/ with zero temporary files written on the remote host.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host":           map[string]any{"type": "string", "description": "Host alias from list_hosts (must have 'mysql' configured in hosts.json)"},
+					"database":       map[string]any{"type": "string", "description": "Database name to dump (e.g. xtwin)"},
+					"tables":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional specific table names to dump (omit for full database)"},
+					"no_create_info": map[string]any{"type": "boolean", "description": "If true, passes --no-create-info --replace (useful for migration_record watermarks)"},
+					"compress_gzip":  map[string]any{"type": "boolean", "description": "Gzip stream on remote before transferring (default true)"},
+					"output_file":    map[string]any{"type": "string", "description": "Relative output path under local exports/ (e.g. 'humeng/mysql/xtwin.sql.gz')"},
+				},
+				"required": []string{"host", "database", "output_file"},
+			},
+		},
+		{
+			"name":        "export_mysql_query",
+			"description": "Execute a strictly read-only MariaDB/MySQL query (enforced by SQL AST/keyword check AND SET SESSION TRANSACTION READ ONLY). Can return inline or stream to a local file under exports/.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host":        map[string]any{"type": "string", "description": "Host alias from list_hosts (must have 'mysql' configured in hosts.json)"},
+					"sql":         map[string]any{"type": "string", "description": "Single read-only SQL statement (SELECT / SHOW / DESCRIBE / EXPLAIN)"},
+					"raw_output":  map[string]any{"type": "boolean", "description": "If true, passes -N -B (tab-separated, no headers)"},
+					"output_file": map[string]any{"type": "string", "description": "Optional relative path under local exports/ to stream output directly to disk"},
+				},
+				"required": []string{"host", "sql"},
+			},
+		},
+		{
+			"name":        "export_clickhouse_query",
+			"description": "Execute a strictly read-only ClickHouse query or sample export with engine-enforced --readonly=1 and resource caps (max_threads, max_memory_usage). SQL is sent over stdin (no remote temp files). Can return inline or stream (with optional gzip) to local exports/.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host":          map[string]any{"type": "string", "description": "Host alias from list_hosts (must have 'clickhouse' configured in hosts.json)"},
+					"sql":           map[string]any{"type": "string", "description": "Single read-only ClickHouse SQL query (SELECT / SHOW / DESCRIBE)"},
+					"format":        map[string]any{"type": "string", "description": "Optional ClickHouse output format (e.g. Native, TabSeparated, JSONEachRow)"},
+					"compress_gzip": map[string]any{"type": "boolean", "description": "Gzip stream on remote before transferring (recommended true for Native exports)"},
+					"output_file":   map[string]any{"type": "string", "description": "Optional relative path under local exports/ (e.g. 'humeng/clickhouse/metrics_samples_energy_7d.native.gz')"},
+				},
+				"required": []string{"host", "sql"},
+			},
+		},
+		{
+			"name":        "export_files_stream",
+			"description": "Stream remote Linux files or directories as a tar.gz archive directly to local exports/ using 'tar -czf -' (zero temporary files written on remote host).",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host":         map[string]any{"type": "string", "description": "Host alias from list_hosts"},
+					"remote_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "List of absolute Linux file/directory paths to archive"},
+					"output_file":  map[string]any{"type": "string", "description": "Relative output path under local exports/ (e.g. 'humeng/configs_raw.tar.gz')"},
+				},
+				"required": []string{"host", "remote_paths", "output_file"},
+			},
+		},
 	}
+}
+
+func formatBytes(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.2f %cB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
+func formatStreamResult(res *sshclient.StreamResult) string {
+	var b strings.Builder
+	b.WriteString("Export completed (zero remote temp files written):\n")
+	b.WriteString(fmt.Sprintf("- local_path: %s\n", res.LocalPath))
+	b.WriteString(fmt.Sprintf("- size: %s (%d bytes)\n", formatBytes(res.Bytes), res.Bytes))
+	b.WriteString(fmt.Sprintf("- sha256: %s\n", res.SHA256))
+	b.WriteString(fmt.Sprintf("- duration: %s\n", res.Duration.Round(time.Millisecond)))
+	if strings.TrimSpace(res.Stderr) != "" {
+		b.WriteString(fmt.Sprintf("- remote_stderr:\n%s\n", strings.TrimSpace(res.Stderr)))
+	}
+	return b.String()
 }
 
 func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage) (string, bool) {
@@ -217,6 +302,16 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 				port = 22
 			}
 			b.WriteString(fmt.Sprintf("- %s: %s@%s:%d", a, h.User, h.Host, port))
+			var extras []string
+			if h.MySQL != nil {
+				extras = append(extras, fmt.Sprintf("mysql=%s:%d", h.MySQL.Host, h.MySQL.Port))
+			}
+			if h.ClickHouse != nil {
+				extras = append(extras, fmt.Sprintf("clickhouse=%s:%d", h.ClickHouse.Host, h.ClickHouse.Port))
+			}
+			if len(extras) > 0 {
+				b.WriteString(" [" + strings.Join(extras, ", ") + "]")
+			}
 			if h.Description != "" {
 				b.WriteString(" — " + h.Description)
 			}
@@ -329,7 +424,263 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 		}
 		return out, false
 
+	case "export_mysql_dump":
+		var a struct {
+			Host         string   `json:"host"`
+			Database     string   `json:"database"`
+			Tables       []string `json:"tables"`
+			NoCreateInfo bool     `json:"no_create_info"`
+			CompressGzip *bool    `json:"compress_gzip"`
+			OutputFile   string   `json:"output_file"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid args: " + err.Error(), true
+		}
+		if err := validator.ValidateDBIdentifier(a.Database); err != nil {
+			return "BLOCKED: " + err.Error(), true
+		}
+		for _, tbl := range a.Tables {
+			if err := validator.ValidateDBIdentifier(tbl); err != nil {
+				return "BLOCKED: " + err.Error(), true
+			}
+		}
+		relPath, err := validator.ValidateExportRelativePath(a.OutputFile)
+		if err != nil {
+			return "BLOCKED: " + err.Error(), true
+		}
+		hc, err := client.ResolveHost(a.Host)
+		if err != nil {
+			return err.Error(), true
+		}
+		if hc.MySQL == nil {
+			return fmt.Sprintf("host %q has no 'mysql' section configured in hosts.json", a.Host), true
+		}
+		compress := true
+		if a.CompressGzip != nil {
+			compress = *a.CompressGzip
+		}
+
+		// Build non-locking mysqldump command with MYSQL_PWD env (not visible in ps / audit log)
+		var args []string
+		args = append(args,
+			shellSingleQuote(hc.MySQL.DumpBin),
+			"-h", shellSingleQuote(hc.MySQL.Host),
+			"-P", fmt.Sprintf("%d", hc.MySQL.Port),
+			"-u", shellSingleQuote(hc.MySQL.User),
+			"--single-transaction", "--quick", "--hex-blob",
+		)
+		if a.NoCreateInfo {
+			args = append(args, "--no-create-info", "--replace")
+		} else {
+			args = append(args, "--routines", "--triggers")
+		}
+		if len(a.Tables) > 0 {
+			args = append(args, shellSingleQuote(a.Database))
+			for _, t := range a.Tables {
+				args = append(args, shellSingleQuote(t))
+			}
+		} else {
+			args = append(args, "--databases", shellSingleQuote(a.Database))
+		}
+
+		dumpCmd := strings.Join(args, " ")
+		if compress {
+			dumpCmd += " | gzip"
+		}
+		auditCmd := dumpCmd
+		fullCmd := "set -o pipefail; "
+		if hc.MySQL.Password != "" {
+			fullCmd += "MYSQL_PWD=" + shellSingleQuote(hc.MySQL.Password) + " "
+		}
+		fullCmd += dumpCmd
+
+		res, err := client.ExecStreamToFile(ctx, a.Host, "export_mysql_dump", fullCmd, auditCmd, nil, relPath, sshclient.MaxExportBytes)
+		if err != nil {
+			return err.Error(), true
+		}
+		return formatStreamResult(res), false
+
+	case "export_mysql_query":
+		var a struct {
+			Host       string `json:"host"`
+			SQL        string `json:"sql"`
+			RawOutput  bool   `json:"raw_output"`
+			OutputFile string `json:"output_file"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid args: " + err.Error(), true
+		}
+		if err := validator.ValidateReadOnlySQL(a.SQL); err != nil {
+			client.WriteAudit(sshclient.AuditEntry{
+				HostAlias: a.Host, Tool: "export_mysql_query", Command: a.SQL,
+				Decision: "blocked", Error: err.Error(),
+			})
+			return "BLOCKED BY READ-ONLY SQL POLICY: " + err.Error(), true
+		}
+		hc, err := client.ResolveHost(a.Host)
+		if err != nil {
+			return err.Error(), true
+		}
+		if hc.MySQL == nil {
+			return fmt.Sprintf("host %q has no 'mysql' section configured in hosts.json", a.Host), true
+		}
+
+		args := []string{
+			shellSingleQuote(hc.MySQL.Bin),
+			"-h", shellSingleQuote(hc.MySQL.Host),
+			"-P", fmt.Sprintf("%d", hc.MySQL.Port),
+			"-u", shellSingleQuote(hc.MySQL.User),
+		}
+		if a.RawOutput {
+			args = append(args, "-N", "-B")
+		}
+		baseCmd := strings.Join(args, " ")
+		fullCmd := baseCmd
+		if hc.MySQL.Password != "" {
+			fullCmd = "MYSQL_PWD=" + shellSingleQuote(hc.MySQL.Password) + " " + baseCmd
+		}
+
+		// Engine-level read-only transaction enforcement via stdin
+		enforcedSQL := "SET SESSION TRANSACTION READ ONLY;\n" + strings.TrimRight(strings.TrimSpace(a.SQL), ";") + ";\n"
+		auditCmd := fmt.Sprintf("mysql_ro_query: %s", strings.TrimSpace(a.SQL))
+
+		if a.OutputFile != "" {
+			relPath, err := validator.ValidateExportRelativePath(a.OutputFile)
+			if err != nil {
+				return "BLOCKED: " + err.Error(), true
+			}
+			res, err := client.ExecStreamToFile(ctx, a.Host, "export_mysql_query", fullCmd, auditCmd, strings.NewReader(enforcedSQL), relPath, sshclient.MaxExportBytes)
+			if err != nil {
+				return err.Error(), true
+			}
+			return formatStreamResult(res), false
+		}
+
+		out, err := client.ExecWithStdin(ctx, a.Host, "export_mysql_query", fullCmd, auditCmd, strings.NewReader(enforcedSQL), 60*time.Second)
+		if err != nil {
+			return err.Error(), true
+		}
+		return out, false
+
+	case "export_clickhouse_query":
+		var a struct {
+			Host         string `json:"host"`
+			SQL          string `json:"sql"`
+			Format       string `json:"format"`
+			CompressGzip bool   `json:"compress_gzip"`
+			OutputFile   string `json:"output_file"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid args: " + err.Error(), true
+		}
+		if err := validator.ValidateReadOnlySQL(a.SQL); err != nil {
+			client.WriteAudit(sshclient.AuditEntry{
+				HostAlias: a.Host, Tool: "export_clickhouse_query", Command: a.SQL,
+				Decision: "blocked", Error: err.Error(),
+			})
+			return "BLOCKED BY READ-ONLY SQL POLICY: " + err.Error(), true
+		}
+		if err := validator.ValidateClickHouseFormat(a.Format); err != nil {
+			return "BLOCKED: " + err.Error(), true
+		}
+		hc, err := client.ResolveHost(a.Host)
+		if err != nil {
+			return err.Error(), true
+		}
+		if hc.ClickHouse == nil {
+			return fmt.Sprintf("host %q has no 'clickhouse' section configured in hosts.json", a.Host), true
+		}
+
+		// Engine-level hard read-only (--readonly=1) + memory/thread safety caps
+		args := []string{
+			shellSingleQuote(hc.ClickHouse.Bin),
+			"-h", shellSingleQuote(hc.ClickHouse.Host),
+			"--port", fmt.Sprintf("%d", hc.ClickHouse.Port),
+			"-u", shellSingleQuote(hc.ClickHouse.User),
+			"--readonly=1",
+			fmt.Sprintf("--max_threads=%d", hc.ClickHouse.MaxThreads),
+			fmt.Sprintf("--max_memory_usage=%d", hc.ClickHouse.MaxMemoryUsage),
+		}
+		if a.Format != "" {
+			args = append(args, "--format="+a.Format)
+		}
+
+		auditArgs := append([]string{}, args...)
+		if hc.ClickHouse.Password != "" {
+			args = append(args, "--password="+shellSingleQuote(hc.ClickHouse.Password))
+			auditArgs = append(auditArgs, "--password=<REDACTED>")
+		}
+
+		chCmd := strings.Join(args, " ")
+		auditCmd := strings.Join(auditArgs, " ") + " | SQL: " + truncateForAudit(a.SQL, 500)
+		if a.CompressGzip {
+			chCmd = "set -o pipefail; " + chCmd + " | gzip"
+			auditCmd += " | gzip"
+		}
+
+		sqlPayload := strings.TrimSpace(a.SQL) + "\n"
+
+		if a.OutputFile != "" {
+			relPath, err := validator.ValidateExportRelativePath(a.OutputFile)
+			if err != nil {
+				return "BLOCKED: " + err.Error(), true
+			}
+			res, err := client.ExecStreamToFile(ctx, a.Host, "export_clickhouse_query", chCmd, auditCmd, strings.NewReader(sqlPayload), relPath, sshclient.MaxExportBytes)
+			if err != nil {
+				return err.Error(), true
+			}
+			return formatStreamResult(res), false
+		}
+
+		if a.CompressGzip {
+			return "compress_gzip=true requires output_file to be specified", true
+		}
+		out, err := client.ExecWithStdin(ctx, a.Host, "export_clickhouse_query", chCmd, auditCmd, strings.NewReader(sqlPayload), 2*time.Minute)
+		if err != nil {
+			return err.Error(), true
+		}
+		return out, false
+
+	case "export_files_stream":
+		var a struct {
+			Host        string   `json:"host"`
+			RemotePaths []string `json:"remote_paths"`
+			OutputFile  string   `json:"output_file"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid args: " + err.Error(), true
+		}
+		if len(a.RemotePaths) == 0 {
+			return "remote_paths cannot be empty", true
+		}
+		relPath, err := validator.ValidateExportRelativePath(a.OutputFile)
+		if err != nil {
+			return "BLOCKED: " + err.Error(), true
+		}
+		quotedPaths := make([]string, 0, len(a.RemotePaths))
+		for _, p := range a.RemotePaths {
+			if err := validator.ValidatePath(p); err != nil {
+				return "BLOCKED: " + err.Error(), true
+			}
+			quotedPaths = append(quotedPaths, shellSingleQuote(p))
+		}
+		// tar -czf - streams directly to stdout; zero temp files written on remote host
+		cmd := "tar -czf - -- " + strings.Join(quotedPaths, " ")
+		res, err := client.ExecStreamToFile(ctx, a.Host, "export_files_stream", cmd, cmd, nil, relPath, sshclient.MaxExportBytes)
+		if err != nil {
+			return err.Error(), true
+		}
+		return formatStreamResult(res), false
+
 	default:
 		return "unknown tool: " + name, true
 	}
+}
+
+func truncateForAudit(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "...[truncated]"
 }

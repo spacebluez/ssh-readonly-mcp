@@ -5,14 +5,24 @@
       "port": 22,
       "user": "ops",
       "password": "CHANGE_ME",
-      "description": "Customer App Server #1 (copy to hosts.json and update)"
-    },
-    "customer-db-1": {
-      "host": "192.168.1.101",
-      "port": 22,
-      "user": "ops",
-      "password_env": "CUSTOMER_DB_1_PASS",
-      "description": "Reads password from environment variable to avoid plaintext on disk"
+      "description": "客户现场应用服务器 #1（含可选 MySQL / ClickHouse 只读导出配置）",
+      "mysql": {
+        "bin": "/usr/bin/mysql",
+        "dump_bin": "/usr/bin/mysqldump",
+        "host": "127.0.0.1",
+        "port": 3306,
+        "user": "readonly_user",
+        "password": "CHANGE_ME"
+      },
+      "clickhouse": {
+        "bin": "/usr/bin/clickhouse-client",
+        "host": "127.0.0.1",
+        "port": 9000,
+        "user": "readonly_user",
+        "password": "CHANGE_ME",
+        "max_threads": 2,
+        "max_memory_usage": 2000000000
+      }
     }
   }
 }

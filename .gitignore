@@ -1,5 +1,6 @@
-# Sensitive credentials & runtime logs
+# Sensitive credentials, exported data & runtime logs
 hosts.json
+exports/
 logs/
 *.log
 *.jsonl

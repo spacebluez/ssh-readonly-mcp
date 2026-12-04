@@ -3,8 +3,11 @@ package sshclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,17 +17,42 @@ import (
 )
 
 const (
-	MaxOutputBytes = 64 * 1024 // 64KB cap to protect agent context
+	MaxOutputBytes = 64 * 1024               // 64KB cap for inline tool outputs
+	MaxExportBytes = 2 * 1024 * 1024 * 1024  // 2GB cap for streaming local exports
 	DefaultTimeout = 15 * time.Second
+	ExportTimeout  = 30 * time.Minute
 )
 
-type HostConfig struct {
+type MySQLConfig struct {
+	Bin         string `json:"bin,omitempty"`
+	DumpBin     string `json:"dump_bin,omitempty"`
 	Host        string `json:"host"`
 	Port        int    `json:"port"`
 	User        string `json:"user"`
 	Password    string `json:"password,omitempty"`
 	PasswordEnv string `json:"password_env,omitempty"`
-	Description string `json:"description,omitempty"`
+}
+
+type ClickHouseConfig struct {
+	Bin            string `json:"bin,omitempty"`
+	Host           string `json:"host"`
+	Port           int    `json:"port"`
+	User           string `json:"user"`
+	Password       string `json:"password,omitempty"`
+	PasswordEnv    string `json:"password_env,omitempty"`
+	MaxThreads     int    `json:"max_threads,omitempty"`
+	MaxMemoryUsage int64  `json:"max_memory_usage,omitempty"`
+}
+
+type HostConfig struct {
+	Host        string            `json:"host"`
+	Port        int               `json:"port"`
+	User        string            `json:"user"`
+	Password    string            `json:"password,omitempty"`
+	PasswordEnv string            `json:"password_env,omitempty"`
+	Description string            `json:"description,omitempty"`
+	MySQL       *MySQLConfig      `json:"mysql,omitempty"`
+	ClickHouse  *ClickHouseConfig `json:"clickhouse,omitempty"`
 }
 
 type HostsFile struct {
@@ -40,17 +68,31 @@ type AuditEntry struct {
 	Decision  string `json:"decision"`
 	Error     string `json:"error,omitempty"`
 	Duration  string `json:"duration,omitempty"`
+	Bytes     int64  `json:"bytes,omitempty"`
+	LocalFile string `json:"local_file,omitempty"`
+}
+
+type StreamResult struct {
+	LocalPath string
+	Bytes     int64
+	SHA256    string
+	Duration  time.Duration
+	Stderr    string
 }
 
 type Client struct {
-	HostsPath string
-	AuditPath string
+	PluginRoot string
+	HostsPath  string
+	AuditPath  string
+	ExportsDir string
 }
 
 func New(pluginRoot string) *Client {
 	return &Client{
-		HostsPath: filepath.Join(pluginRoot, "hosts.json"),
-		AuditPath: filepath.Join(pluginRoot, "logs", "audit.jsonl"),
+		PluginRoot: pluginRoot,
+		HostsPath:  filepath.Join(pluginRoot, "hosts.json"),
+		AuditPath:  filepath.Join(pluginRoot, "logs", "audit.jsonl"),
+		ExportsDir: filepath.Join(pluginRoot, "exports"),
 	}
 }
 
@@ -87,6 +129,43 @@ func (c *Client) ResolveHost(alias string) (HostConfig, error) {
 	if hc.Password == "" {
 		return HostConfig{}, fmt.Errorf("no password configured for host %q (set 'password' or 'password_env' in hosts.json)", alias)
 	}
+	if hc.MySQL != nil {
+		if hc.MySQL.Bin == "" {
+			hc.MySQL.Bin = "mysql"
+		}
+		if hc.MySQL.DumpBin == "" {
+			hc.MySQL.DumpBin = "mysqldump"
+		}
+		if hc.MySQL.Host == "" {
+			hc.MySQL.Host = "127.0.0.1"
+		}
+		if hc.MySQL.Port == 0 {
+			hc.MySQL.Port = 3306
+		}
+		if hc.MySQL.Password == "" && hc.MySQL.PasswordEnv != "" {
+			hc.MySQL.Password = os.Getenv(hc.MySQL.PasswordEnv)
+		}
+	}
+	if hc.ClickHouse != nil {
+		if hc.ClickHouse.Bin == "" {
+			hc.ClickHouse.Bin = "clickhouse-client"
+		}
+		if hc.ClickHouse.Host == "" {
+			hc.ClickHouse.Host = "127.0.0.1"
+		}
+		if hc.ClickHouse.Port == 0 {
+			hc.ClickHouse.Port = 9000
+		}
+		if hc.ClickHouse.MaxThreads <= 0 {
+			hc.ClickHouse.MaxThreads = 2
+		}
+		if hc.ClickHouse.MaxMemoryUsage <= 0 {
+			hc.ClickHouse.MaxMemoryUsage = 2000000000 // 2GB safety cap
+		}
+		if hc.ClickHouse.Password == "" && hc.ClickHouse.PasswordEnv != "" {
+			hc.ClickHouse.Password = os.Getenv(hc.ClickHouse.PasswordEnv)
+		}
+	}
 	return hc, nil
 }
 
@@ -103,17 +182,7 @@ func (c *Client) WriteAudit(entry AuditEntry) {
 	}
 }
 
-func (c *Client) Exec(ctx context.Context, alias, toolName, command string) (string, error) {
-	start := time.Now()
-	hc, err := c.ResolveHost(alias)
-	if err != nil {
-		c.WriteAudit(AuditEntry{
-			HostAlias: alias, Tool: toolName, Command: command,
-			Decision: "error", Error: err.Error(),
-		})
-		return "", err
-	}
-
+func (c *Client) dial(hc HostConfig) (*ssh.Client, string, error) {
 	target := fmt.Sprintf("%s@%s:%d", hc.User, hc.Host, hc.Port)
 	cfg := &ssh.ClientConfig{
 		User: hc.User,
@@ -128,17 +197,39 @@ func (c *Client) Exec(ctx context.Context, alias, toolName, command string) (str
 			}),
 		},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         10 * time.Second,
+		Timeout:         15 * time.Second,
 	}
-
 	addr := net.JoinHostPort(hc.Host, fmt.Sprintf("%d", hc.Port))
 	conn, err := ssh.Dial("tcp", addr, cfg)
 	if err != nil {
+		return nil, target, fmt.Errorf("ssh connect to %s failed: %w", target, err)
+	}
+	return conn, target, nil
+}
+
+func (c *Client) Exec(ctx context.Context, alias, toolName, command string) (string, error) {
+	return c.ExecWithStdin(ctx, alias, toolName, command, command, nil, DefaultTimeout)
+}
+
+// ExecWithStdin runs a command with optional stdin and redacted auditCommand string.
+func (c *Client) ExecWithStdin(ctx context.Context, alias, toolName, command, auditCommand string, stdin io.Reader, timeout time.Duration) (string, error) {
+	start := time.Now()
+	hc, err := c.ResolveHost(alias)
+	if err != nil {
 		c.WriteAudit(AuditEntry{
-			HostAlias: alias, Target: target, Tool: toolName, Command: command,
+			HostAlias: alias, Tool: toolName, Command: auditCommand,
+			Decision: "error", Error: err.Error(),
+		})
+		return "", err
+	}
+
+	conn, target, err := c.dial(hc)
+	if err != nil {
+		c.WriteAudit(AuditEntry{
+			HostAlias: alias, Target: target, Tool: toolName, Command: auditCommand,
 			Decision: "connect_error", Error: err.Error(), Duration: time.Since(start).String(),
 		})
-		return "", fmt.Errorf("ssh connect to %s failed: %w", target, err)
+		return "", err
 	}
 	defer conn.Close()
 
@@ -153,8 +244,14 @@ func (c *Client) Exec(ctx context.Context, alias, toolName, command string) (str
 	stderr.max = 16 * 1024
 	sess.Stdout = &stdout
 	sess.Stderr = &stderr
+	if stdin != nil {
+		sess.Stdin = stdin
+	}
 
-	runCtx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -168,7 +265,7 @@ func (c *Client) Exec(ctx context.Context, alias, toolName, command string) (str
 	case <-runCtx.Done():
 		_ = sess.Signal(ssh.SIGKILL)
 		_ = sess.Close()
-		runErr = fmt.Errorf("command timed out after %s", DefaultTimeout)
+		runErr = fmt.Errorf("command timed out after %s", timeout)
 	}
 
 	auditErr := ""
@@ -176,8 +273,9 @@ func (c *Client) Exec(ctx context.Context, alias, toolName, command string) (str
 		auditErr = runErr.Error()
 	}
 	c.WriteAudit(AuditEntry{
-		HostAlias: alias, Target: target, Tool: toolName, Command: command,
+		HostAlias: alias, Target: target, Tool: toolName, Command: auditCommand,
 		Decision: "allowed", Error: auditErr, Duration: time.Since(start).String(),
+		Bytes: int64(stdout.buf.Len()),
 	})
 
 	var out bytes.Buffer
@@ -193,6 +291,141 @@ func (c *Client) Exec(ctx context.Context, alias, toolName, command string) (str
 		out.WriteString(fmt.Sprintf("\n[exit note: %v]", runErr))
 	}
 	return out.String(), nil
+}
+
+// ExecStreamToFile executes a read-only remote command and streams stdout directly
+// into a local file under exports/, writing zero temporary files on the remote host.
+func (c *Client) ExecStreamToFile(ctx context.Context, alias, toolName, command, auditCommand string, stdin io.Reader, relOutputPath string, maxBytes int64) (*StreamResult, error) {
+	start := time.Now()
+	hc, err := c.ResolveHost(alias)
+	if err != nil {
+		c.WriteAudit(AuditEntry{
+			HostAlias: alias, Tool: toolName, Command: auditCommand,
+			Decision: "error", Error: err.Error(),
+		})
+		return nil, err
+	}
+
+	localPath := filepath.Join(c.ExportsDir, relOutputPath)
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create local export dir: %w", err)
+	}
+
+	conn, target, err := c.dial(hc)
+	if err != nil {
+		c.WriteAudit(AuditEntry{
+			HostAlias: alias, Target: target, Tool: toolName, Command: auditCommand,
+			Decision: "connect_error", Error: err.Error(), Duration: time.Since(start).String(),
+		})
+		return nil, err
+	}
+	defer conn.Close()
+
+	sess, err := conn.NewSession()
+	if err != nil {
+		return nil, fmt.Errorf("create ssh session failed: %w", err)
+	}
+	defer sess.Close()
+
+	stdoutPipe, err := sess.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout pipe failed: %w", err)
+	}
+	var stderr limitedBuffer
+	stderr.max = 32 * 1024
+	sess.Stderr = &stderr
+	if stdin != nil {
+		sess.Stdin = stdin
+	}
+
+	// Write to temporary local file first, rename on clean completion
+	tmpPath := localPath + ".part"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create local file %s: %w", tmpPath, err)
+	}
+
+	if err := sess.Start(command); err != nil {
+		f.Close()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("failed to start remote command: %w", err)
+	}
+
+	if maxBytes <= 0 {
+		maxBytes = MaxExportBytes
+	}
+	runCtx, cancel := context.WithTimeout(ctx, ExportTimeout)
+	defer cancel()
+
+	hasher := sha256.New()
+	writer := io.MultiWriter(f, hasher)
+
+	type copyResult struct {
+		n   int64
+		err error
+	}
+	copyCh := make(chan copyResult, 1)
+	go func() {
+		limited := io.LimitReader(stdoutPipe, maxBytes+1)
+		n, copyErr := io.Copy(writer, limited)
+		if n > maxBytes {
+			copyErr = fmt.Errorf("export exceeded safety size cap (%d bytes)", maxBytes)
+		}
+		copyCh <- copyResult{n: n, err: copyErr}
+	}()
+
+	var written int64
+	var copyErr error
+	select {
+	case res := <-copyCh:
+		written = res.n
+		copyErr = res.err
+	case <-runCtx.Done():
+		_ = sess.Signal(ssh.SIGKILL)
+		_ = sess.Close()
+		copyErr = fmt.Errorf("export timed out after %s", ExportTimeout)
+	}
+
+	waitErr := sess.Wait()
+	closeErr := f.Close()
+
+	var finalErr error
+	if copyErr != nil {
+		finalErr = copyErr
+	} else if waitErr != nil {
+		finalErr = fmt.Errorf("remote command failed: %w (stderr: %s)", waitErr, stderr.buf.String())
+	} else if closeErr != nil {
+		finalErr = closeErr
+	}
+
+	if finalErr != nil {
+		_ = os.Remove(tmpPath)
+		c.WriteAudit(AuditEntry{
+			HostAlias: alias, Target: target, Tool: toolName, Command: auditCommand,
+			Decision: "export_error", Error: finalErr.Error(), Duration: time.Since(start).String(),
+			Bytes: written, LocalFile: localPath,
+		})
+		return nil, finalErr
+	}
+
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("failed to finalize local file: %w", err)
+	}
+
+	res := &StreamResult{
+		LocalPath: localPath,
+		Bytes:     written,
+		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
+		Duration:  time.Since(start),
+		Stderr:    stderr.buf.String(),
+	}
+	c.WriteAudit(AuditEntry{
+		HostAlias: alias, Target: target, Tool: toolName, Command: auditCommand,
+		Decision: "allowed", Duration: res.Duration.String(),
+		Bytes: res.Bytes, LocalFile: res.LocalPath,
+	})
+	return res, nil
 }
 
 type limitedBuffer struct {
