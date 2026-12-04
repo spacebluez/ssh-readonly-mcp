@@ -221,16 +221,16 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
-			"name":        "export_clickhouse_query",
-			"description": "Execute a strictly read-only ClickHouse query or sample export with engine-enforced --readonly=1 and resource caps (max_threads, max_memory_usage). SQL is sent over stdin (no remote temp files). Can return inline or stream (with optional gzip) to local exports/.",
+			"name":        "export_ch_query",
+			"description": "Execute a strictly read-only ClickHouse query (enforced by SQL check and --readonly=1). Can return inline or stream to a local file under exports/.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"host":          map[string]any{"type": "string", "description": "Host alias from list_hosts (must have 'clickhouse' configured in hosts.json)"},
-					"sql":           map[string]any{"type": "string", "description": "Single read-only ClickHouse SQL query (SELECT / SHOW / DESCRIBE)"},
-					"output_format": map[string]any{"type": "string", "description": "Optional ClickHouse output format (e.g. Native, TabSeparated, JSONEachRow)"},
-					"compress_gzip": map[string]any{"type": "boolean", "description": "Gzip stream on remote before transferring (recommended true for Native exports)"},
-					"output_file":   map[string]any{"type": "string", "description": "Optional relative path under local exports/ (e.g. 'humeng/clickhouse/metrics_samples_energy_7d.native.gz')"},
+					"host":          map[string]any{"type": "string", "description": "Host alias from list_hosts"},
+					"sql":           map[string]any{"type": "string", "description": "Single read-only ClickHouse SQL query"},
+					"ch_fmt":        map[string]any{"type": "string", "description": "Optional ClickHouse output format (e.g. Native, TabSeparated)"},
+					"compress_gzip": map[string]any{"type": "boolean", "description": "Gzip stream before transferring"},
+					"output_file":   map[string]any{"type": "string", "description": "Optional relative path under local exports/"},
 				},
 				"required": []string{"host", "sql"},
 			},
@@ -562,10 +562,11 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 		}
 		return out, false
 
-	case "export_clickhouse_query":
+	case "export_ch_query", "export_clickhouse_query":
 		var a struct {
 			Host         string `json:"host"`
 			SQL          string `json:"sql"`
+			ChFmt        string `json:"ch_fmt"`
 			OutputFormat string `json:"output_format"`
 			Format       string `json:"format"`
 			CompressGzip bool   `json:"compress_gzip"`
@@ -574,7 +575,10 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return "invalid args: " + err.Error(), true
 		}
-		chFormat := a.OutputFormat
+		chFormat := a.ChFmt
+		if chFormat == "" {
+			chFormat = a.OutputFormat
+		}
 		if chFormat == "" {
 			chFormat = a.Format
 		}
