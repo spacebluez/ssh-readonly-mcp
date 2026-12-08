@@ -733,12 +733,16 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 		if a.TuplesOnly {
 			args = append(args, "-t", "-A")
 		}
+		isOpenGauss := hc.OpenGauss != nil || strings.Contains(strings.ToLower(filepath.Base(pg.Bin)), "gsql")
+		if isOpenGauss && pg.Password != "" {
+			args = append(args, "-W", shellSingleQuote(pg.Password))
+		}
 		baseCmd := strings.Join(args, " ")
 		var envPrefix []string
 		if pg.LDLibraryPath != "" {
 			envPrefix = append(envPrefix, "LD_LIBRARY_PATH="+shellSingleQuote(pg.LDLibraryPath)+":${LD_LIBRARY_PATH}")
 		}
-		if pg.Password != "" {
+		if !isOpenGauss && pg.Password != "" {
 			envPrefix = append(envPrefix, "PGPASSWORD="+shellSingleQuote(pg.Password))
 		}
 		fullCmd := baseCmd
@@ -822,18 +826,25 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 			args = append(args, "-t", shellSingleQuote(t))
 		}
 		args = append(args, shellSingleQuote(a.Database))
+		isOpenGauss := hc.OpenGauss != nil || strings.Contains(strings.ToLower(filepath.Base(pg.DumpBin)), "gs_dump")
+		auditArgs := append([]string{}, args...)
+		if isOpenGauss && pg.Password != "" {
+			args = append(args, "-W", shellSingleQuote(pg.Password))
+			auditArgs = append(auditArgs, "-W", "<REDACTED>")
+		}
 
 		dumpCmd := strings.Join(args, " ")
+		auditCmd := strings.Join(auditArgs, " ")
 		if compress {
 			dumpCmd += " | gzip"
+			auditCmd += " | gzip"
 		}
-		auditCmd := dumpCmd
 
 		var envPrefix []string
 		if pg.LDLibraryPath != "" {
 			envPrefix = append(envPrefix, "LD_LIBRARY_PATH="+shellSingleQuote(pg.LDLibraryPath)+":${LD_LIBRARY_PATH}")
 		}
-		if pg.Password != "" {
+		if !isOpenGauss && pg.Password != "" {
 			envPrefix = append(envPrefix, "PGPASSWORD="+shellSingleQuote(pg.Password))
 		}
 		fullCmd := "set -o pipefail; "
