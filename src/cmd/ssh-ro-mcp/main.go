@@ -99,7 +99,7 @@ func handleRequest(client *sshclient.Client, req rpcRequest) rpcResponse {
 				},
 				"serverInfo": map[string]any{
 					"name":    "ssh-readonly-debug",
-					"version": "1.1.0",
+					"version": "1.2.0",
 				},
 			},
 		}
@@ -236,6 +236,38 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 		{
+			"name":        "export_pg_query",
+			"description": "Execute a strictly read-only openGauss or PostgreSQL query (enforced by SQL check AND SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY). Supports specifying database and streaming to local exports/.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host":        map[string]any{"type": "string", "description": "Host alias from list_hosts (must have 'opengauss' or 'postgres' configured)"},
+					"database":    map[string]any{"type": "string", "description": "Optional target database name (defaults to configured database, e.g. postgres, dboperator, xtwin)"},
+					"sql":         map[string]any{"type": "string", "description": "Single read-only SQL statement (SELECT / SHOW / EXPLAIN / WITH)"},
+					"tuples_only": map[string]any{"type": "boolean", "description": "If true, passes -t -A (unaligned tuples only, no headers)"},
+					"output_file": map[string]any{"type": "string", "description": "Optional relative path under local exports/ to stream output directly to disk"},
+				},
+				"required": []string{"host", "sql"},
+			},
+		},
+		{
+			"name":        "export_pg_dump",
+			"description": "Stream a non-locking openGauss (gs_dump) or PostgreSQL (pg_dump) database backup directly to local exports/ with zero temporary files written on the remote host.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host":          map[string]any{"type": "string", "description": "Host alias from list_hosts (must have 'opengauss' or 'postgres' configured)"},
+					"database":      map[string]any{"type": "string", "description": "Database name to dump (e.g. xtwin, dboperator)"},
+					"tables":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional specific table names to dump (omit for full database)"},
+					"schema_only":   map[string]any{"type": "boolean", "description": "If true, dump only DDL schema (--schema-only)"},
+					"data_only":     map[string]any{"type": "boolean", "description": "If true, dump only data (--data-only)"},
+					"compress_gzip": map[string]any{"type": "boolean", "description": "Gzip stream on remote before transferring (default true)"},
+					"output_file":   map[string]any{"type": "string", "description": "Relative output path under local exports/ (e.g. 'dev149/pg/xtwin.sql.gz')"},
+				},
+				"required": []string{"host", "database", "output_file"},
+			},
+		},
+		{
 			"name":        "export_files_stream",
 			"description": "Stream remote Linux files or directories as a tar.gz archive directly to local exports/ using 'tar -czf -' (zero temporary files written on remote host).",
 			"inputSchema": map[string]any{
@@ -308,6 +340,11 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 			}
 			if h.ClickHouse != nil {
 				extras = append(extras, fmt.Sprintf("clickhouse=%s:%d", h.ClickHouse.Host, h.ClickHouse.Port))
+			}
+			if h.OpenGauss != nil {
+				extras = append(extras, fmt.Sprintf("opengauss=%s:%d", h.OpenGauss.Host, h.OpenGauss.Port))
+			} else if h.Postgres != nil {
+				extras = append(extras, fmt.Sprintf("postgres=%s:%d", h.Postgres.Host, h.Postgres.Port))
 			}
 			if len(extras) > 0 {
 				b.WriteString(" [" + strings.Join(extras, ", ") + "]")
@@ -649,6 +686,167 @@ func executeTool(client *sshclient.Client, name string, rawArgs json.RawMessage)
 			return err.Error(), true
 		}
 		return out, false
+
+	case "export_pg_query":
+		var a struct {
+			Host       string `json:"host"`
+			Database   string `json:"database"`
+			SQL        string `json:"sql"`
+			TuplesOnly bool   `json:"tuples_only"`
+			OutputFile string `json:"output_file"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid args: " + err.Error(), true
+		}
+		if err := validator.ValidateReadOnlySQL(a.SQL); err != nil {
+			client.WriteAudit(sshclient.AuditEntry{
+				HostAlias: a.Host, Tool: "export_pg_query", Command: a.SQL,
+				Decision: "blocked", Error: err.Error(),
+			})
+			return "BLOCKED BY READ-ONLY SQL POLICY: " + err.Error(), true
+		}
+		hc, err := client.ResolveHost(a.Host)
+		if err != nil {
+			return err.Error(), true
+		}
+		pg := hc.EffectivePG()
+		if pg == nil {
+			return fmt.Sprintf("host %q has no 'opengauss' or 'postgres' section configured in hosts.json", a.Host), true
+		}
+		dbName := pg.Database
+		if a.Database != "" {
+			if err := validator.ValidateDBIdentifier(a.Database); err != nil {
+				return "BLOCKED: " + err.Error(), true
+			}
+			dbName = a.Database
+		}
+
+		args := []string{
+			shellSingleQuote(pg.Bin),
+			"-h", shellSingleQuote(pg.Host),
+			"-p", fmt.Sprintf("%d", pg.Port),
+			"-U", shellSingleQuote(pg.User),
+			"-d", shellSingleQuote(dbName),
+			"-X",
+			"-v", "ON_ERROR_STOP=1",
+		}
+		if a.TuplesOnly {
+			args = append(args, "-t", "-A")
+		}
+		baseCmd := strings.Join(args, " ")
+		var envPrefix []string
+		if pg.LDLibraryPath != "" {
+			envPrefix = append(envPrefix, "LD_LIBRARY_PATH="+shellSingleQuote(pg.LDLibraryPath)+":${LD_LIBRARY_PATH}")
+		}
+		if pg.Password != "" {
+			envPrefix = append(envPrefix, "PGPASSWORD="+shellSingleQuote(pg.Password))
+		}
+		fullCmd := baseCmd
+		if len(envPrefix) > 0 {
+			fullCmd = strings.Join(envPrefix, " ") + " " + baseCmd
+		}
+
+		// Engine-level read-only session enforcement via stdin
+		enforcedSQL := "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;\n" + strings.TrimRight(strings.TrimSpace(a.SQL), ";") + ";\n"
+		auditCmd := fmt.Sprintf("pg_ro_query(db=%s): %s", dbName, truncateForAudit(a.SQL, 500))
+
+		if a.OutputFile != "" {
+			relPath, err := validator.ValidateExportRelativePath(a.OutputFile)
+			if err != nil {
+				return "BLOCKED: " + err.Error(), true
+			}
+			res, err := client.ExecStreamToFile(ctx, a.Host, "export_pg_query", fullCmd, auditCmd, strings.NewReader(enforcedSQL), relPath, sshclient.MaxExportBytes)
+			if err != nil {
+				return err.Error(), true
+			}
+			return formatStreamResult(res), false
+		}
+
+		out, err := client.ExecWithStdin(ctx, a.Host, "export_pg_query", fullCmd, auditCmd, strings.NewReader(enforcedSQL), 60*time.Second)
+		if err != nil {
+			return err.Error(), true
+		}
+		return out, false
+
+	case "export_pg_dump":
+		var a struct {
+			Host         string   `json:"host"`
+			Database     string   `json:"database"`
+			Tables       []string `json:"tables"`
+			SchemaOnly   bool     `json:"schema_only"`
+			DataOnly     bool     `json:"data_only"`
+			CompressGzip *bool    `json:"compress_gzip"`
+			OutputFile   string   `json:"output_file"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return "invalid args: " + err.Error(), true
+		}
+		if err := validator.ValidateDBIdentifier(a.Database); err != nil {
+			return "BLOCKED: " + err.Error(), true
+		}
+		for _, tbl := range a.Tables {
+			if err := validator.ValidateDBIdentifier(tbl); err != nil {
+				return "BLOCKED: " + err.Error(), true
+			}
+		}
+		relPath, err := validator.ValidateExportRelativePath(a.OutputFile)
+		if err != nil {
+			return "BLOCKED: " + err.Error(), true
+		}
+		hc, err := client.ResolveHost(a.Host)
+		if err != nil {
+			return err.Error(), true
+		}
+		pg := hc.EffectivePG()
+		if pg == nil {
+			return fmt.Sprintf("host %q has no 'opengauss' or 'postgres' section configured in hosts.json", a.Host), true
+		}
+		compress := true
+		if a.CompressGzip != nil {
+			compress = *a.CompressGzip
+		}
+
+		args := []string{
+			shellSingleQuote(pg.DumpBin),
+			"-h", shellSingleQuote(pg.Host),
+			"-p", fmt.Sprintf("%d", pg.Port),
+			"-U", shellSingleQuote(pg.User),
+			"--no-owner", "--no-privileges",
+		}
+		if a.SchemaOnly {
+			args = append(args, "--schema-only")
+		} else if a.DataOnly {
+			args = append(args, "--data-only")
+		}
+		for _, t := range a.Tables {
+			args = append(args, "-t", shellSingleQuote(t))
+		}
+		args = append(args, shellSingleQuote(a.Database))
+
+		dumpCmd := strings.Join(args, " ")
+		if compress {
+			dumpCmd += " | gzip"
+		}
+		auditCmd := dumpCmd
+
+		var envPrefix []string
+		if pg.LDLibraryPath != "" {
+			envPrefix = append(envPrefix, "LD_LIBRARY_PATH="+shellSingleQuote(pg.LDLibraryPath)+":${LD_LIBRARY_PATH}")
+		}
+		if pg.Password != "" {
+			envPrefix = append(envPrefix, "PGPASSWORD="+shellSingleQuote(pg.Password))
+		}
+		fullCmd := "set -o pipefail; "
+		if len(envPrefix) > 0 {
+			fullCmd += strings.Join(envPrefix, " ") + " "
+		}
+		fullCmd += dumpCmd
+
+		res, err := client.ExecStreamToFile(ctx, a.Host, "export_pg_dump", fullCmd, auditCmd, nil, relPath, sshclient.MaxExportBytes)
+		if err != nil {
+			return err.Error(), true
+		}
+		return formatStreamResult(res), false
 
 	case "export_files_stream":
 		var a struct {

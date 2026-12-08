@@ -20,7 +20,9 @@ You are operating against a customer's production Linux server. **All remote act
 6. `export_mysql_dump(host, database, tables?, no_create_info?, compress_gzip?, output_file)` — Non-locking MariaDB/MySQL dump (`--single-transaction --quick`) streamed directly to local disk.
 7. `export_mysql_query(host, sql, raw_output?, output_file?)` — Engine-enforced `SET SESSION TRANSACTION READ ONLY` query.
 8. `export_ch_query(host, sql, ch_fmt?, compress_gzip?, output_file?)` — Engine-enforced `--readonly=1 --max_threads=2 --max_memory_usage=2000000000` ClickHouse query/sample export via stdin (supports large `IN (...)` lists without remote temp files).
-9. `export_files_stream(host, remote_paths, output_file)` — Streams `tar -czf -` directly to local disk without creating remote archives.
+9. `export_pg_query(host, sql, database?, tuples_only?, output_file?)` — Engine-enforced `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` query for openGauss (`gsql`) or PostgreSQL (`psql`).
+10. `export_pg_dump(host, database, tables?, schema_only?, data_only?, compress_gzip?, output_file)` — Non-locking `gs_dump` / `pg_dump` streamed directly to local `exports/`.
+11. `export_files_stream(host, remote_paths, output_file)` — Streams `tar -czf -` directly to local disk without creating remote archives.
 
 ## Workflow for Mock Data Export & Test Environment Staging
 

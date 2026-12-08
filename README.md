@@ -16,6 +16,7 @@
    * `export_mysql_dump`：强制 `--single-transaction --quick`（不锁表）+ `gzip` 流式直写本地 `exports/`，不占客户机磁盘。
    * `export_mysql_query`：SQL 校验 + 引擎级 `SET SESSION TRANSACTION READ ONLY` 双重只读保护。
    * `export_ch_query`：SQL 校验 + 引擎级 `--readonly=1 --max_threads=2 --max_memory_usage=2000000000` 防写防 OOM，SQL 走 stdin 支持超长 `IN (...)` 抽样并 `Native + gzip` 流式落盘本地。
+   * `export_pg_query` / `export_pg_dump`（v1.2 新增）：支持 **openGauss**（`gsql`/`gs_dump`，含 `ld_library_path`）与 **PostgreSQL**（`psql`/`pg_dump`），强制引擎级 `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`，支持按库查询与不锁表流式导出。
    * `export_files_stream`：通过 `tar -czf -` 流式拉取文件/配置到本地，不在客户机写任何临时包。
 3. **Bash AST 语法级白名单（`exec_readonly`）**：基于 `mvdan.cc/sh/v3/syntax` 解析完整 Bash AST，而非脆弱的正则黑名单：
    * 只放行严格白名单内的只读命令（`cat`/`head`/`tail`/`grep`/`ps`/`ss`/`df`/`free`/`journalctl`/`systemctl status`/`docker ps|logs|inspect`/`nginx -t` 等）。

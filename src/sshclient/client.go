@@ -44,6 +44,18 @@ type ClickHouseConfig struct {
 	MaxMemoryUsage int64  `json:"max_memory_usage,omitempty"`
 }
 
+type PGConfig struct {
+	Bin           string `json:"bin,omitempty"`
+	DumpBin       string `json:"dump_bin,omitempty"`
+	LDLibraryPath string `json:"ld_library_path,omitempty"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	User          string `json:"user"`
+	Password      string `json:"password,omitempty"`
+	PasswordEnv   string `json:"password_env,omitempty"`
+	Database      string `json:"database,omitempty"`
+}
+
 type HostConfig struct {
 	Host        string            `json:"host"`
 	Port        int               `json:"port"`
@@ -53,6 +65,16 @@ type HostConfig struct {
 	Description string            `json:"description,omitempty"`
 	MySQL       *MySQLConfig      `json:"mysql,omitempty"`
 	ClickHouse  *ClickHouseConfig `json:"clickhouse,omitempty"`
+	OpenGauss   *PGConfig         `json:"opengauss,omitempty"`
+	Postgres    *PGConfig         `json:"postgres,omitempty"`
+}
+
+// EffectivePG returns the configured OpenGauss or Postgres section (OpenGauss preferred if both set).
+func (h HostConfig) EffectivePG() *PGConfig {
+	if h.OpenGauss != nil {
+		return h.OpenGauss
+	}
+	return h.Postgres
 }
 
 type HostsFile struct {
@@ -168,6 +190,39 @@ func (c *Client) ResolveHost(alias string) (HostConfig, error) {
 			hc.ClickHouse.Password = os.Getenv(hc.ClickHouse.PasswordEnv)
 		}
 	}
+	normalizePG := func(pg *PGConfig, isOpenGauss bool) {
+		if pg == nil {
+			return
+		}
+		if pg.Bin == "" {
+			if isOpenGauss {
+				pg.Bin = "gsql"
+			} else {
+				pg.Bin = "psql"
+			}
+		}
+		if pg.DumpBin == "" {
+			if isOpenGauss {
+				pg.DumpBin = "gs_dump"
+			} else {
+				pg.DumpBin = "pg_dump"
+			}
+		}
+		if pg.Host == "" {
+			pg.Host = "127.0.0.1"
+		}
+		if pg.Port == 0 {
+			pg.Port = 5432
+		}
+		if pg.Database == "" {
+			pg.Database = "postgres"
+		}
+		if pg.Password == "" && pg.PasswordEnv != "" {
+			pg.Password = os.Getenv(pg.PasswordEnv)
+		}
+	}
+	normalizePG(hc.OpenGauss, true)
+	normalizePG(hc.Postgres, false)
 	return hc, nil
 }
 
