@@ -101,6 +101,8 @@ func (c *Client) LoadHosts() (*HostsFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read hosts config at %s (copy hosts.example.json to hosts.json and fill in your servers): %w", c.HostsPath, err)
 	}
+	// Strip UTF-8 BOM if saved by Windows PowerShell 5.1 / Notepad
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	var hf HostsFile
 	if err := json.Unmarshal(data, &hf); err != nil {
 		return nil, fmt.Errorf("invalid hosts.json format: %w", err)
